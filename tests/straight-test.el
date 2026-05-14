@@ -593,6 +593,172 @@ return nil."
   ('codeberg 'ssh)  "git@codeberg.org:user/repo.git"
   ('sourcehut 'ssh) "git@git.sr.ht:~user/repo")
 
+(defconst straight-test--git-env
+  '("GIT_CONFIG_GLOBAL=/dev/null"
+    "GIT_CONFIG_SYSTEM=/dev/null"
+    "GIT_AUTHOR_NAME=straight"
+    "GIT_AUTHOR_EMAIL=straight@example.com"
+    "GIT_COMMITTER_NAME=straight"
+    "GIT_COMMITTER_EMAIL=straight@example.com")
+  "Environment entries making git invocations in tests hermetic.")
+
+(defun straight-test--broken-single-branch-clone (base local-repo)
+  "Create a single-branch clone with a stale frozen refspec.
+BASE is a straight base directory.  Create an upstream repo whose
+default branch is `master', single-branch clone it into BASE's
+repos directory as LOCAL-REPO, then rename upstream's `master' to
+`main'.  The clone's frozen refspec now names a branch the remote
+no longer advertises, so a plain \"git fetch\" fails.  Return the
+path of the upstream repository."
+  (let* ((straight-base-dir base)
+         (straight--default-directory nil)
+         (straight--process-warn nil)
+         (upstream (expand-file-name "upstream" base))
+         (clone (directory-file-name (straight--repos-dir local-repo))))
+    (make-directory (straight--repos-dir) t)
+    (let ((default-directory base))
+      (straight--process-output
+       "git" "init" "-q" "-b" "master" upstream))
+    (let ((default-directory upstream))
+      (straight--process-output
+       "git" "commit" "-q" "--allow-empty" "-m" "initial"))
+    ;; Single-branch clone, as straight does when the recipe or
+    ;; `straight-vc-git-default-clone-depth' asks for one.
+    (let ((default-directory base))
+      (straight--process-output
+       "git" "clone" "-q" "--origin" "origin" "--single-branch"
+       "--branch" "master" upstream clone))
+    ;; Upstream renames `master' to `main'.
+    (let ((default-directory upstream))
+      (straight--process-output "git" "branch" "-m" "master" "main")
+      (straight--process-output
+       "git" "symbolic-ref" "HEAD" "refs/heads/main"))
+    upstream))
+
+(ert-deftest straight-vc-git--reconcile-default-branch ()
+  "Reconcile a frozen single-branch refspec after an upstream rename.
+Single-branch clones freeze a refspec naming a specific branch.
+When the remote renames its default branch, \"git fetch\" fails
+permanently until the refspec is reconciled with the remote."
+  (skip-unless (executable-find "git"))
+  (let* ((tmp (file-name-as-directory
+               (make-temp-file "straight-test-reconcile-" t)))
+         (straight-base-dir tmp)
+         (straight--default-directory nil)
+         (straight--process-warn nil)
+         (process-environment
+          (append straight-test--git-env process-environment)))
+    (unwind-protect
+        (progn
+          (straight-test--broken-single-branch-clone tmp "pkg")
+          (let ((default-directory (straight--repos-dir "pkg")))
+            ;; Precondition: the frozen refspec breaks plain fetch.
+            (should-not
+             (straight--process-run-p "git" "fetch" "origin"))
+            ;; Reconciliation rewrites the refspec, fetches, and
+            ;; reports the remote's real default branch.
+            (should
+             (equal "main"
+                    (straight-vc-git--reconcile-default-branch
+                     "origin")))
+            ;; The refspec was rewritten to the new branch...
+            (should
+             (equal "+refs/heads/main:refs/remotes/origin/main"
+                    (straight--process-output
+                     "git" "config" "remote.origin.fetch")))
+            ;; ...the new ref was fetched, the stale one pruned...
+            (should
+             (straight--process-run-p
+              "git" "rev-parse" "--verify" "--quiet"
+              "refs/remotes/origin/main"))
+            (should-not
+             (straight--process-run-p
+              "git" "rev-parse" "--verify" "--quiet"
+              "refs/remotes/origin/master"))
+            ;; ...and origin/HEAD points at the new branch.
+            (should
+             (equal "refs/remotes/origin/main"
+                    (straight--process-output
+                     "git" "symbolic-ref"
+                     "refs/remotes/origin/HEAD")))
+            ;; A plain fetch works again.
+            (should (straight--process-run-p "git" "fetch" "origin"))
+            ;; Reconciliation is idempotent once branches agree.
+            (should-not
+             (straight-vc-git--reconcile-default-branch "origin"))))
+      (delete-directory tmp t))))
+
+(ert-deftest straight-vc-git-fetch-from-remote ()
+  "Heal a renamed default branch through the fetch VC method.
+`straight-vc-fetch-from-remote' must recover from a stale frozen
+single-branch refspec instead of failing the way \"doom sync -u\"
+does."
+  (skip-unless (executable-find "git"))
+  (let* ((tmp (file-name-as-directory
+               (make-temp-file "straight-test-fetch-" t)))
+         (straight-base-dir tmp)
+         (straight--default-directory nil)
+         (straight--process-warn nil)
+         (process-environment
+          (append straight-test--git-env process-environment))
+         ;; With no `:host', `straight-vc-git--encode-url' leaves
+         ;; `:repo' untouched, so the upstream path doubles as the
+         ;; remote URL the clone already has.
+         (recipe (list :package "pkg" :type 'git :local-repo "pkg"
+                       :repo (straight-test--broken-single-branch-clone
+                              tmp "pkg"))))
+    (unwind-protect
+        (progn
+          ;; Precondition: the frozen refspec breaks plain fetch.
+          (let ((default-directory (straight--repos-dir "pkg")))
+            (should-not
+             (straight--process-run-p "git" "fetch" "origin")))
+          ;; The VC fetch method reconciles and succeeds.
+          (should (straight-vc-fetch-from-remote recipe))
+          (let ((default-directory (straight--repos-dir "pkg")))
+            ;; The frozen refspec was rewritten to the new branch...
+            (should
+             (equal "+refs/heads/main:refs/remotes/origin/main"
+                    (straight--process-output
+                     "git" "config" "remote.origin.fetch")))
+            ;; ...and origin/HEAD now resolves to it.
+            (should
+             (equal "refs/remotes/origin/main"
+                    (straight--process-output
+                     "git" "symbolic-ref"
+                     "refs/remotes/origin/HEAD")))))
+      (delete-directory tmp t))))
+
+(ert-deftest straight-vc-git-fetch-from-remote-pinned-branch ()
+  "A recipe that pins `:branch' is not silently reconciled.
+When the recipe explicitly requests a branch, a fetch failure
+must surface as an error rather than the refspec being rewritten
+to follow the remote's renamed default branch."
+  (skip-unless (executable-find "git"))
+  (let* ((tmp (file-name-as-directory
+               (make-temp-file "straight-test-pinned-" t)))
+         (straight-base-dir tmp)
+         (straight--default-directory nil)
+         (straight--process-warn nil)
+         (process-environment
+          (append straight-test--git-env process-environment))
+         (recipe (list :package "pkg" :type 'git :local-repo "pkg"
+                       :branch "master"
+                       :repo (straight-test--broken-single-branch-clone
+                              tmp "pkg"))))
+    (unwind-protect
+        (progn
+          ;; The pinned branch is gone upstream, so the fetch fails
+          ;; and must not be reconciled away.
+          (should-error (straight-vc-fetch-from-remote recipe))
+          ;; The frozen refspec is left exactly as it was.
+          (let ((default-directory (straight--repos-dir "pkg")))
+            (should
+             (equal "+refs/heads/master:refs/remotes/origin/master"
+                    (straight--process-output
+                     "git" "config" "remote.origin.fetch")))))
+      (delete-directory tmp t))))
+
 (straight-deftest straight--versions-dir ()
   (let ((straight-base-dir straight-test-mock-user-emacs-dir))
     (should (string= (file-name-as-directory

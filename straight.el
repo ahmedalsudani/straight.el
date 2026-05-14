@@ -3254,6 +3254,69 @@ normalize."
                  (straight-register-repo-modification local-repo))
              (cl-return-from straight-vc-git-normalize t))))))
 
+(defun straight-vc-git--remote-head-branch (remote)
+  "Return the name of REMOTE's current default branch, or nil.
+This queries REMOTE directly with git-ls-remote(1), so the answer
+reflects the remote's real HEAD even when the local fetch refspec
+has gone stale (e.g. after the remote renamed its default
+branch)."
+  (straight--process-with-result
+      (straight--process-run "git" "ls-remote" "--symref" remote "HEAD")
+    (when (and success
+               (string-match
+                "^ref: refs/heads/\\(.+\\)\tHEAD$" stdout))
+      (match-string 1 stdout))))
+
+(defun straight-vc-git--reconcile-default-branch (remote)
+  "Reconcile a frozen single-branch fetch refspec for REMOTE.
+Single-branch clones (see `straight-vc-git-default-clone-depth')
+freeze a refspec like
+
+    +refs/heads/master:refs/remotes/REMOTE/master
+
+into the local config.  When the remote renames its default
+branch, that ref disappears and \"git fetch\" fails permanently,
+since nothing ever rewrites the refspec.
+
+Detect that case by querying REMOTE directly: if it has a single,
+non-wildcard fetch refspec naming a branch that no longer matches
+the remote's real HEAD, rewrite the refspec to the new branch,
+fetch REMOTE, point origin/HEAD at the new branch, and return its
+name.  Return nil when there is nothing to reconcile (a wildcard
+refspec, an already-current refspec, or REMOTE could not be
+queried) or when the rewritten refspec still does not let \"git
+fetch\" succeed."
+  (let* ((key (format "remote.%s.fetch" remote))
+         (refspecs
+          (straight--process-with-result
+              (straight--process-run "git" "config" "--get-all" key)
+            (when success (split-string stdout "\n" t)))))
+    ;; Only the simple frozen single-branch case is safe to rewrite:
+    ;; exactly one refspec, naming a concrete branch, not a wildcard.
+    (when (and refspecs
+               (null (cdr refspecs))
+               (string-match
+                "\\`\\+?refs/heads/\\([^*:]+\\):refs/remotes/[^/]+/\\1\\'"
+                (car refspecs)))
+      (let ((old (match-string 1 (car refspecs)))
+            (new (straight-vc-git--remote-head-branch remote)))
+        (when (and new
+                   (not (string= old new))
+                   (straight--process-run-p
+                    "git" "config" key
+                    (format "+refs/heads/%s:refs/remotes/%s/%s"
+                            new remote new))
+                   ;; The rewritten refspec is what lets this fetch
+                   ;; succeed; only claim success if it does.
+                   (straight--process-run-p "git" "fetch" remote))
+          ;; refs/remotes/REMOTE/NEW exists now, so origin/HEAD and
+          ;; the stale tracking ref can be fixed up (best effort).
+          (straight--process-run-p "git" "remote" "set-head" remote new)
+          (straight--process-run-p
+           "git" "branch" "--remotes" "--delete"
+           (format "%s/%s" remote old))
+          new)))))
+
 (cl-defun straight-vc-git-fetch-from-remote (recipe &optional from-upstream)
   "Using straight.el-style RECIPE, fetch from the primary remote.
 If FROM-UPSTREAM is non-nil, fetch from the upstream remote
@@ -3261,16 +3324,30 @@ instead, if the recipe configures a fork. The FROM-UPSTREAM
 argument is not part of the VC API."
   (cl-block nil
     (straight-vc-git--destructure recipe
-        (upstream-repo upstream-remote repo remote fork)
+        (upstream-repo upstream-branch upstream-remote
+                       repo branch remote fork)
       (when (and from-upstream (not fork))
         (cl-return t))
       (let ((repo (if from-upstream upstream-repo repo))
+            (branch (if from-upstream upstream-branch branch))
             (remote (if from-upstream upstream-remote remote)))
         (unless repo
           (cl-return t))
         (while t
           (and (straight-vc-git--ensure-remotes recipe)
-               (straight--process-output "git" "fetch" remote)
+               ;; A single-branch clone freezes its fetch refspec; if
+               ;; the remote later renames its default branch, fetch
+               ;; fails permanently.  When the recipe pins no branch,
+               ;; try to reconcile the refspec with the remote;
+               ;; otherwise, or if that does not help, surface the
+               ;; original error.
+               (condition-case err
+                   (straight--process-output "git" "fetch" remote)
+                 (error
+                  (or (and (null branch)
+                           (straight-vc-git--reconcile-default-branch
+                            remote))
+                      (signal (car err) (cdr err)))))
                (cl-return t)))))))
 
 (cl-defun straight-vc-git-fetch-from-upstream (recipe)
